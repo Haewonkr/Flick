@@ -77,6 +77,16 @@ let translations: [String: (en: String, de: String)] = [
         "Add up to %ld folders besides Downloads. Subfolders aren’t watched.",
         "Neben Downloads bis zu %ld Ordner hinzufügen. Unterordner werden nicht überwacht."),
     "폴더 추가…": ("Add Folder…", "Ordner hinzufügen…"),
+    "표시 위치": ("Where to Show", "Anzeigeort"),
+    "새 파일을 띄울 곳": ("Show new files in", "Neue Dateien anzeigen in"),
+    "우측 상단 팝업": ("Top-right popup", "Pop-up oben rechts"),
+    "DynamicLake 플러그인": ("DynamicLake plugin", "DynamicLake-Plugin"),
+    "화면 오른쪽 위에 뜹니다. 키보드 단축키와 하위 폴더를 쓸 수 있습니다.":
+        ("Appears in the top-right corner. Keyboard shortcuts and subfolders work here.",
+         "Erscheint oben rechts. Tastenkürzel und Unterordner funktionieren hier."),
+    "DynamicLake 에 설치한 Flick 플러그인이 띄웁니다. 감시와 이동도 플러그인이 합니다.":
+        ("The Flick plugin installed in DynamicLake shows it, and does the watching and moving too.",
+         "Das in DynamicLake installierte Flick-Plugin zeigt sie an und übernimmt auch Überwachung und Verschieben."),
     "팝업": ("Popup", "Pop-up"),
     "타이핑 중엔 키보드 가져오지 않기": ("Don’t Take Keyboard While Typing", "Beim Tippen Tastatur nicht übernehmen"),
     "키를 누르던 중에 팝업이 뜨면 입력은 그대로 두고, 팝업을 클릭해야 키로 고를 수 있습니다.": (
@@ -172,6 +182,36 @@ let translations: [String: (en: String, de: String)] = [
     "폴더를 고르면 대기 중인 파일도 같은 곳으로 옮깁니다. 바꾼 이름은 이 파일에만 적용됩니다.": (
         "Waiting files go to the same folder. A new name applies to this file only.",
         "Wartende Dateien landen im selben Ordner. Ein neuer Name gilt nur für diese Datei."),
+
+    "지금 설치": ("Install Now", "Jetzt installieren"),
+    "설치하는 중…": ("Installing…", "Wird installiert…"),
+    "이미 있는 앱 교체": ("Replace Existing App", "Vorhandene App ersetzen"),
+    "설치됨 · 열기": ("Installed · Open", "Installiert · Öffnen"),
+    "닫기": ("Close", "Schließen"),
+    "설치된 버전 %@ → 새 버전 %@. 이전 앱은 휴지통으로 갑니다.": (
+        "Installed %@ → new %@. The old app goes to the Trash.",
+        "Installiert: %@ → neu: %@. Die alte App kommt in den Papierkorb."),
+    "%@ 앱이 켜져 있습니다. 종료한 뒤 다시 누르세요.": ("%@ is running. Quit it, then try again.",
+                                          "%@ läuft gerade. Beende die App und versuche es erneut."),
+    "자동으로 설치할 수 없어 이미지를 열었습니다. 직접 설치하세요.": (
+        "This image can’t be installed automatically, so Flick opened it. Install it by hand.",
+        "Dieses Image lässt sich nicht automatisch installieren und wurde geöffnet. Bitte manuell installieren."),
+    "글꼴 설치": ("Install Font", "Schrift installieren"),
+    "이미 있는 글꼴 교체": ("Replace Existing Font", "Vorhandene Schrift ersetzen"),
+    "이미 설치됨. 파일은 그대로 두었습니다.": ("Already installed. The file was left where it is.",
+                                "Bereits installiert. Die Datei bleibt, wo sie ist."),
+    "이름은 같고 내용이 다릅니다. 이전 글꼴은 휴지통으로 갑니다.": (
+        "Same name, different contents. The old font goes to the Trash.",
+        "Gleicher Name, anderer Inhalt. Die alte Schrift kommt in den Papierkorb."),
+    "글꼴로 읽을 수 없는 파일이라 설치하지 않았습니다.": ("Not installed: this file can’t be read as a font.",
+                                        "Nicht installiert: Die Datei ist nicht als Schrift lesbar."),
+    "설치 프로그램 열기": ("Open Installer", "Installationsprogramm öffnen"),
+    "여는 중…": ("Opening…", "Wird geöffnet…"),
+    "휴지통으로": ("Move to Trash", "In den Papierkorb"),
+    "설치가 끝나면 누르세요.": ("Press when the installation is done.", "Nach Abschluss der Installation drücken."),
+    "설치 프로그램을 열지 못했습니다": ("Couldn’t Open Installer", "Installationsprogramm konnte nicht geöffnet werden"),
+    "휴지통으로 보내지 못했습니다": ("Couldn’t Move to Trash", "Konnte nicht in den Papierkorb gelegt werden"),
+    "설치하지 못했습니다": ("Couldn’t Install", "Installation fehlgeschlagen"),
 
     // 바탕화면 위젯
     "팝업에서 그대로 둔 파일입니다. 누르면 팝업이 다시 떠 옮길 수 있습니다.": (

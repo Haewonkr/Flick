@@ -50,6 +50,21 @@ struct Checks {
             assert(!shouldIgnore(name), "처리했어야 함: \(name)")
         }
 
+        // 본 파일: 있는 동안은 다시 안 뜨고, 폴더를 떠나면 잊어서 같은 이름이 다시 뜬다
+        var seen = Set<String>()
+        func event(exists: Bool, removed: Bool = false, busy: Bool = false, paused: Bool = false) -> Bool {
+            isNewFile("/w/a", exists: exists, removed: removed, busy: busy, paused: paused, seen: &seen)
+        }
+        assert(event(exists: true))
+        assert(!event(exists: true) && !event(exists: true, removed: true))      // 덮어쓰기. 삭제와 묶여 와도 있으면 그대로
+        assert(!event(exists: false) && seen.isEmpty && event(exists: true))     // 옮겨 나감(삭제 표시 없음) → 재수신
+        assert(!event(exists: false, removed: true) && event(exists: true))      // 삭제 → 재수신
+        assert(!event(exists: false, busy: true) && !event(exists: true))        // 다루는 중에 잠깐 없어져도 한 번만
+        assert(!event(exists: false, paused: true) && seen.isEmpty)              // 멈춘 동안에도 떠난 건 잊고
+        assert(!event(exists: true, paused: true) && seen.isEmpty)               // 새 파일은 띄우지 않는다
+        assert(!event(exists: false, removed: true) && seen.isEmpty)             // 모르는 파일의 삭제
+        assert(event(exists: false) && !event(exists: true, busy: true))         // Safari: 이름 바꾸기 직후 아직 안 보여도 한 번만
+
         // 프리셋 경로의 ~ 확장
         let p = Preset(name: "t", path: "~/Documents")
         assert(p.url.path == NSHomeDirectory() + "/Documents", p.url.path)
@@ -223,6 +238,207 @@ struct Checks {
             }
         }
 
+        checkPackage()
+        try checkFont()
+        try checkInstall()
+
         print("모든 점검 통과")
+    }
+
+    /// 설치 프로그램은 띄우지 않고 판정과 상태만 본다.
+    static func checkPackage() {
+        for name in ["a.pkg", "a.PKG", "a.mpkg", "a.b.Mpkg"] { assert(InstallKind(URL(fileURLWithPath: "/x/" + name)) == .package, name) }
+        for name in ["pkg", "a.pkg.zip", "a.pkgx"] { assert(InstallKind(URL(fileURLWithPath: "/x/" + name)) == nil, name) }
+        let trash = L("휴지통으로"), open = L("설치 프로그램 열기")
+        assert(InstallKind.package.title(.ready(note: nil)) == open)
+        assert(InstallKind.package.title(.working) == L("여는 중…"))
+        assert(InstallKind.package.title(InstallPhase(openingFailedWith: nil)) == trash)
+        // 열지 못하면 휴지통이 아니라 다시 열기이고, 이유가 보인다.
+        let failed = InstallPhase(openingFailedWith: CocoaError(.fileNoSuchFile))
+        assert(InstallKind.package.title(failed) == open && failed != .ready(note: nil))
+    }
+
+    /// 시스템 글꼴의 복사본을 임시 폴더에 설치해 본다. 휴지통도 임시 폴더다.
+    static func checkFont() throws {
+        for name in ["a.ttf", "a.OTF", "a.Ttc"] { assert(InstallKind(URL(fileURLWithPath: "/x/" + name)) == .font, name) }
+        assert(InstallKind(URL(fileURLWithPath: "/x/a.DMG")) == .app)
+        for name in ["a.pdf", "ttf", "a.ttf.zip"] { assert(InstallKind(URL(fileURLWithPath: "/x/" + name)) == nil, name) }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("flick-font-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let inbox = root.appendingPathComponent("inbox"), fonts = root.appendingPathComponent("Fonts"), bin = root.appendingPathComponent("trash")
+        for dir in [inbox, bin] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let system = "/System/Library/Fonts/Supplemental/"
+        let arial = try Data(contentsOf: URL(fileURLWithPath: system + "Arial.ttf"))
+        let georgia = try Data(contentsOf: URL(fileURLWithPath: system + "Georgia.ttf"))
+        let file = inbox.appendingPathComponent("내 글꼴.ttf"), dest = fonts.appendingPathComponent("내 글꼴.ttf")
+        func read(_ url: URL) -> Data? { try? Data(contentsOf: url) }
+        func names(_ dir: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted() }
+        var trashFails = false
+        func install(_ replace: Bool = false) -> FontResult {
+            installFont(file, into: fonts, as: file.lastPathComponent, replace: replace) {
+                if trashFails { throw CocoaError(.fileWriteUnknown) }
+                try fm.moveItem(at: $0, to: bin.appendingPathComponent($0.lastPathComponent))
+            }
+        }
+
+        // 깨진 글꼴은 폴더도 만들지 않는다. 정상 글꼴은 옮기고, 출처 같은 속성도 따라간다.
+        for bad in [Data(), Data("글꼴이 아님".utf8), arial.prefix(200)] {
+            try bad.write(to: file)
+            assert(install() == .notFont && read(file) == bad && !fm.fileExists(atPath: fonts.path), "\(bad.count)")
+        }
+        try arial.write(to: file)
+        assert(install() == .installed(dest) && read(dest) == arial && names(inbox).isEmpty)
+
+        // 같은 내용이면 replace 여도 그대로, 다르면 묻기만 한다.
+        try arial.write(to: file)
+        assert(install() == .same && install(true) == .same && names(inbox) == [file.lastPathComponent])
+        try georgia.write(to: file)
+        assert(setxattr(file.path, "com.apple.quarantine", "0083;0;;", 8, 0, 0) == 0)
+        assert(install() == .different && read(dest) == arial && read(file) == georgia)
+
+        // 교체하다 실패하면 이전 글꼴과 받은 파일이 모두 남고 임시 폴더는 없다. 성공하면 이전 것만 휴지통에 있다.
+        trashFails = true
+        let failed = install(true)
+        if case .failed = failed {} else { assertionFailure("\(failed)") }
+        assert(read(dest) == arial && read(file) == georgia && names(fonts) == [dest.lastPathComponent])
+        trashFails = false
+        assert(install(true) == .installed(dest) && read(dest) == georgia && names(inbox).isEmpty)
+        assert(getxattr(dest.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
+        assert(names(fonts) == [dest.lastPathComponent] && read(bin.appendingPathComponent(dest.lastPathComponent)) == arial)
+
+        // 되돌리기와 같은 이동: 새 글꼴은 받은 폴더로, 이전 글꼴은 휴지통에 그대로
+        assert(try! move(dest, into: inbox) == file && read(file) == georgia && names(fonts).isEmpty && names(bin).count == 1)
+    }
+
+    /// 임시로 만든 .dmg 를 임시 폴더에 설치해 본다. 휴지통도 임시 폴더다.
+    static func checkInstall() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("flick-install-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let bin = root.appendingPathComponent("trash")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+
+        @discardableResult func run(_ args: [String], input: String = "") throws -> String {
+            let p = Process(), i = Pipe(), o = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            p.arguments = args
+            (p.standardInput, p.standardOutput, p.standardError) = (i, o, FileHandle.nullDevice)
+            try p.run()
+            i.fileHandleForWriting.write(Data(input.utf8))
+            try i.fileHandleForWriting.close()
+            let out = o.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            assert(p.terminationStatus == 0, "hdiutil \(args)")
+            return String(decoding: out, as: UTF8.self)
+        }
+        func makeApp(_ url: URL, version: String, id: String = "test.flick.sample") throws {
+            try fm.createDirectory(at: url.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            let info = ["CFBundleIdentifier": id, "CFBundleShortVersionString": version]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: url.appendingPathComponent("Contents/Info.plist"))
+        }
+        func version(_ app: URL) -> String? {
+            NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String
+        }
+        func folder(_ name: String) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        /// quarantine 이 붙은, 방금 받은 것 같은 이미지.
+        func makeImage(_ name: String, fill: (URL) throws -> Void) throws -> URL {
+            let src = try folder("src-" + name), dmg = root.appendingPathComponent(name + ".dmg")
+            try fill(src)
+            try run(["makehybrid", "-hfs", "-hfs-volume-name", "Flick " + name, "-o", dmg.path, src.path])
+            let q = "0083;66000000;Safari;11111111-2222-3333-4444-555555555555"
+            assert(setxattr(dmg.path, "com.apple.quarantine", q, q.utf8.count, 0, 0) == 0)
+            return dmg
+        }
+        func quarantined(_ url: URL) -> Bool { getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 }
+        func attached(_ dmg: URL) -> Bool { try! run(["info"]).contains(root.lastPathComponent + "/" + dmg.lastPathComponent) }
+        func names(_ dir: URL) -> [String] { try! fm.contentsOfDirectory(atPath: dir.path).sorted() }
+        var running = false
+        var trashFails = false
+        func install(_ dmg: URL, _ dir: URL, replace: Bool = false) -> InstallResult {
+            installApp(from: dmg, into: dir, replace: replace, isRunning: { _ in running }, trash: {
+                if trashFails { throw CocoaError(.fileWriteUnknown) }
+                try fm.moveItem(at: $0, to: bin.appendingPathComponent($0.lastPathComponent))
+            })
+        }
+        /// 설치하지 않은 경우: 이미지는 떼고, 원본은 바이트까지 그대로, 대상 폴더도 그대로.
+        func untouched(_ dmg: URL, _ dir: URL, replace: Bool = false, _ expected: (InstallResult) -> Bool) throws {
+            let bytes = try Data(contentsOf: dmg), before = names(dir)
+            let result = install(dmg, dir, replace: replace)
+            assert(expected(result), "\(dmg.lastPathComponent): \(result)")
+            assert(!attached(dmg) && (try? Data(contentsOf: dmg)) == bytes && names(dir) == before, dmg.lastPathComponent)
+        }
+
+        // 정상 설치. 이름에 공백과 셸 문자가 있어도 되고, quarantine 이 남고, .dmg 만 휴지통으로 간다.
+        let apps = try folder("Applications"), app = apps.appendingPathComponent("Sample $(x) 앱.app", isDirectory: false)
+        let v1 = try makeImage("v1 '$(x)'") {
+            try makeApp($0.appendingPathComponent(app.lastPathComponent), version: "1.0")
+            try fm.createSymbolicLink(atPath: $0.appendingPathComponent("Link.app").path, withDestinationPath: "/System/Applications/Calculator.app")
+        }
+        assert(install(v1, apps) == .installed(app: app, dmgTrashed: true))
+        assert(version(app) == "1.0" && quarantined(app) && quarantined(app.appendingPathComponent("Contents/Info.plist")))
+        assert(!attached(v1) && names(apps) == [app.lastPathComponent] && names(bin) == [v1.lastPathComponent])
+
+        // 이미 있으면 묻고, 켜져 있으면 안 바꾸고, 도중에 실패하면 이전 앱이 남는다.
+        let v2 = try makeImage("v2") { try makeApp($0.appendingPathComponent(app.lastPathComponent), version: "2.0") }
+        try untouched(v2, apps) { $0 == .exists(old: "1.0", new: "2.0") }
+        running = true
+        try untouched(v2, apps, replace: true) { $0 == .running(name: "Sample $(x) 앱") }
+        running = false
+        trashFails = true
+        try untouched(v2, apps, replace: true) { if case .failed = $0 { true } else { false } }
+        trashFails = false
+        assert(version(app) == "1.0")
+        assert(install(v2, apps, replace: true) == .installed(app: app, dmgTrashed: true))
+        assert(!attached(v2) && version(app) == "2.0" && quarantined(app) && names(apps) == [app.lastPathComponent])
+        assert(version(bin.appendingPathComponent(app.lastPathComponent)) == "1.0")
+
+        // 사용자가 이미 열어 둔 이미지는 떼지 않는다.
+        let opened = try makeImage("opened") { try makeApp($0.appendingPathComponent(app.lastPathComponent), version: "3.0") }
+        let mount = try run(["attach", "-nobrowse", "-readonly", opened.path])
+            .components(separatedBy: "\t").last!.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = install(opened, apps), still = attached(opened)
+        try run(["detach", mount])
+        assert(result == .exists(old: "2.0", new: "3.0") && still, "\(result)")
+
+        // 자동으로 설치하지 않는 이미지
+        var manual = try [
+            ("none", { try Data("x".utf8).write(to: $0.appendingPathComponent("a.txt")) }),
+            ("two", { try makeApp($0.appendingPathComponent("A.app"), version: "1"); try makeApp($0.appendingPathComponent("B.app"), version: "1") }),
+            ("link", { try fm.createSymbolicLink(atPath: $0.appendingPathComponent("L.app").path, withDestinationPath: "/System/Applications/Calculator.app") }),
+            ("pkg", { try makeApp($0.appendingPathComponent("A.app"), version: "1"); try Data("x".utf8).write(to: $0.appendingPathComponent("a.pkg")) }),
+            ("other", { try makeApp($0.appendingPathComponent(app.lastPathComponent), version: "1", id: "test.flick.other") }),
+        ].map { (name: String, fill: (URL) throws -> Void) in try makeImage(name, fill: fill) }
+        let broken = root.appendingPathComponent("broken.dmg")
+        try Data("이미지가 아님".utf8).write(to: broken)
+
+        // 암호 · 사용권: 입력을 기다리지 않고 바로 돌아온다. 쓰기 권한이 없으면 붙이지도 않는다.
+        let plain = try makeImage("plain") { try makeApp($0.appendingPathComponent("New.app"), version: "1") }
+        let locked = root.appendingPathComponent("locked.dmg"), licensed = root.appendingPathComponent("licensed.dmg")
+        try run(["convert", plain.path, "-format", "UDZO", "-encryption", "-stdinpass", "-o", locked.path], input: "pw")
+        try run(["convert", plain.path, "-format", "UDZO", "-o", licensed.path])
+        func resource(_ bytes: [UInt8]) -> [[String: Any]] { [["Attributes": "0x0000", "Data": Data(bytes), "ID": "5000", "Name": ""]] }
+        let labels = ["English", "Agree", "Disagree", "Print", "Save", "text"].flatMap { [UInt8($0.utf8.count)] + Array($0.utf8) }
+        let rez = root.appendingPathComponent("license.xml")
+        try PropertyListSerialization.data(fromPropertyList: [
+            "LPic": resource([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]), "STR#": resource([0, 6] + labels), "TEXT": resource(Array("License".utf8)),
+        ], format: .xml, options: 0).write(to: rez)
+        try run(["udifrez", "-xml", rez.path, "", licensed.path])
+        manual += [broken, locked, licensed]
+        let start = Date()
+        DispatchQueue.concurrentPerform(iterations: manual.count) { i in
+            try! untouched(manual[i], apps) { $0 == .manual }
+        }
+        assert(Date().timeIntervalSince(start) < 60)
+        let readOnly = try folder("read-only")
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        try untouched(plain, readOnly) { $0 == .manual }
+        assert(install(plain, apps) == .installed(app: apps.appendingPathComponent("New.app", isDirectory: false), dmgTrashed: true))
     }
 }

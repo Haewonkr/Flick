@@ -81,7 +81,16 @@ struct GeneralSettings: View {
     @AppStorage(typingGuardKey) private var guardTyping = true
     @AppStorage(keyGraceKey) private var grace = true
     @AppStorage(watchDownloadsKey) private var watchDl = true
+    @AppStorage(displayTargetKey) private var target = DisplayTarget.popup
     @State private var folders = watchFolders
+
+    /// 고른 곳이 무엇을 할 수 있는지 한 줄로.
+    private var targetNote: String {
+        switch target {
+        case .popup: L("화면 오른쪽 위에 뜹니다. 키보드 단축키와 하위 폴더를 쓸 수 있습니다.")
+        case .plugin: L("DynamicLake 에 설치한 Flick 플러그인이 띄웁니다. 감시와 이동도 플러그인이 합니다.")
+        }
+    }
 
     private var foldersBinding: Binding<[WatchFolder]> {
         Binding(get: { folders }, set: { folders = $0; watchFolders = $0 })
@@ -126,6 +135,22 @@ struct GeneralSettings: View {
                         .disabled(folders.count >= maxWatchFolders)
                 }
             }
+            Section(L("표시 위치")) {
+                Picker(selection: Binding(get: { target }, set: {
+                    target = $0
+                    // 플러그인은 이 plist 를 직접 읽는다 — 내려쓰지 않으면 몇 초 뒤에야 본다.
+                    UserDefaults.standard.synchronize()
+                })) {
+                    Text(L("우측 상단 팝업")).tag(DisplayTarget.popup)
+                    // 설치돼 있을 때만, 그리고 이미 고른 상태면 사라지지 않게.
+                    if notchPluginInstalled || target == .plugin {
+                        Text(L("DynamicLake 플러그인")).tag(DisplayTarget.plugin)
+                    }
+                } label: {
+                    Text(L("새 파일을 띄울 곳"))
+                    Text(targetNote)
+                }
+            }
             Section(L("팝업")) {
                 Toggle(isOn: $openAfterMove) {
                     Text(L("옮긴 후 파일 열기"))
@@ -135,10 +160,12 @@ struct GeneralSettings: View {
                     Text(L("타이핑 중엔 키보드 가져오지 않기"))
                     Text(L("키를 누르던 중에 팝업이 뜨면 입력은 그대로 두고, 팝업을 클릭해야 키로 고를 수 있습니다."))
                 }
+                .disabled(target != .popup)
                 Toggle(isOn: $grace) {
                     Text(L("뜬 직후 누른 키 무시"))
                     Text(L("팝업이 키보드를 받은 뒤 0.4초 동안 누른 키와 길게 눌러 반복되는 키로는 옮기지 않습니다."))
                 }
+                .disabled(target != .popup)
             }
             Section("Liquid Glass") {
                 if #available(macOS 26, *) {

@@ -163,6 +163,21 @@ func shouldIgnore(_ filename: String) -> Bool {
     return partialExtensions.contains((filename as NSString).pathExtension.lowercased())
 }
 
+/// 감시 폴더의 경로에 이벤트가 왔을 때 새 파일로 다룰지. seen 은 이미 본 파일이고, 폴더를 떠나면 잊는다 —
+/// 같은 이름이 다시 오면 새 파일이다. 이벤트 종류는 묶여서 오면 섞이므로 지금 파일이 있는지로 떠났는지를 본다.
+/// busy(확인 중 · 대기열 · 팝업)면 덮어쓰느라 잠깐 없어진 것일 수 있어 건드리지 않는다. 그 흐름이 끝날 때 스스로 잊는다.
+func isNewFile(_ path: String, exists: Bool, removed: Bool, busy: Bool, paused: Bool, seen: inout Set<String>) -> Bool {
+    if busy { return false }
+    if seen.contains(path) {
+        if !exists { seen.remove(path) }
+        return false
+    }
+    // 삭제가 아닌데 없으면 이름을 바꿔 넣는 중일 수 있다. 새 파일로 보고 조금 뒤 다시 확인한다.
+    guard !paused, exists || !removed else { return false }
+    seen.insert(path)
+    return true
+}
+
 // MARK: - 이동
 
 /// 목적지에 같은 이름이 있으면 `name (2).ext` … 로 비켜간다. 절대 덮어쓰지 않는다.
@@ -312,4 +327,38 @@ func writeWidgetSnapshot(_ snapshot: WidgetSnapshot, to file: URL) -> Bool {
     guard (try? Data(contentsOf: file)) != data else { return false }
     try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
     return (try? data.write(to: file, options: .atomic)) != nil
+}
+
+
+// MARK: - 표시 위치
+
+let displayTargetKey = "displayTarget"
+
+/// 새 파일을 어디에 띄울지. DynamicLake JSON 플러그인도 같은 키를 읽는다.
+enum DisplayTarget: String, CaseIterable, Identifiable {
+    case popup      // 화면 오른쪽 위 팝업
+    case plugin     // DynamicLake 에 설치한 Flick 플러그인 — 감시·이동까지 그쪽이 한다
+
+    var id: String { rawValue }
+
+    /// 고른 적이 없으면 팝업 — Flick 본래 동작.
+    static var current: DisplayTarget {
+        DisplayTarget(rawValue: UserDefaults.standard.string(forKey: displayTargetKey) ?? "") ?? .popup
+    }
+}
+
+/// 예전 `notch`(앱에 들어 있던 DynamicLake 확장)를 고른 설정은 팝업으로 되돌린다.
+/// 플러그인도 같은 키를 읽어서, 값을 그대로 두면 양쪽 다 아무것도 안 띄운다.
+func migrateDisplayTarget() {
+    if UserDefaults.standard.string(forKey: displayTargetKey) == "notch" {
+        UserDefaults.standard.set(DisplayTarget.popup.rawValue, forKey: displayTargetKey)
+    }
+}
+
+/// DynamicLake 에 Flick 플러그인이 설치돼 있나. 설치됐을 때만 설정에 그 선택지를 보인다.
+var notchPluginInstalled: Bool {
+    let path = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/DynamicLake/Plugins/JSON")
+        .appendingPathComponent("io.github.haewonkr.flick.notch.dynamiclakeplugin")
+    return FileManager.default.fileExists(atPath: path.path)
 }

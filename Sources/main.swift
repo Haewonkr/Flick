@@ -192,14 +192,21 @@ final class KeyPanel: NSPanel {
     @objc func hasKeyAppearance() -> Bool { glassActive || isKeyWindow }
 
     private var keySince = Date.distantPast
+    private var buttonChanged = Date.distantPast
     override func becomeKey() {
         super.becomeKey()
         keySince = Date()
     }
 
+    /// 맨 위 버튼의 뜻이 바뀔 때 부른다. 두 번 누른 키가 바뀐 버튼까지 누르지 않게.
+    func buttonDidChange() { buttonChanged = Date() }
+
     /// 키보드를 받은 직후 0.4초와 길게 눌러 반복되는 키는 버린다 — 치던 손이 그대로 들어와 파일을 옮기지 않게.
     /// 이름 입력칸에서는 반복(지우기 연타 등)을 살린다.
     private func swallow(_ event: NSEvent) -> Bool {
+        // 맨 위 버튼(⌘↩)은 누를 때마다 뜻이 바뀌어 교체나 휴지통으로 이어진다. 유예를 꺼 두었어도 연달아 눌리지 않게 한다.
+        if event.type == .keyDown, event.keyCode == 36, event.modifierFlags.contains(.command),
+           event.isARepeat || Date().timeIntervalSince(buttonChanged) < 0.4 { return true }
         guard keyGrace, event.type == .keyDown, !(firstResponder is NSText) else { return false }
         return event.isARepeat || Date().timeIntervalSince(keySince) < 0.4
     }
@@ -296,6 +303,12 @@ struct PickerView: View {
     let onMove: (URL, String, Bool, Bool) -> Void
     let onOther: (String, Bool, Bool) -> Void
     let onKeep: (String) -> Void
+    /// 이미 있는 것을 바꿀지, 파일 이름, 옮긴 뒤 열지, 끝나면 다음 상태를 받을 콜백을 받는다.
+    let onInstall: (Bool, String, Bool, @escaping (InstallPhase) -> Void) -> Void
+    /// 설치가 끝난 팝업을 닫는다. 앱을 넘기면 연다.
+    let onInstalled: (URL?) -> Void
+    /// 설치 프로그램으로 연 파일을 휴지통으로 보낸다. 실패하면 이유를 받는다.
+    let onTrash: (@escaping (InstallPhase) -> Void) -> Void
 
     /// 확정한 새 이름(확장자 제외). 비어 있으면 원래 이름.
     @State private var stem = ""
@@ -308,6 +321,59 @@ struct PickerView: View {
     /// 타이핑 중이라 키보드를 안 가져온 동안엔 부제 대신 클릭하라는 안내를 보인다.
     /// KeyPanel 이 키 겉모습을 고정해 controlActiveState 가 늘 .key 라, 앱 활성 여부를 직접 본다.
     @State private var appActive = NSApp.isActive
+    @State private var phase = InstallPhase.ready(note: nil)
+
+    /// 설치하고 .dmg 를 휴지통으로 보냈으면 옮길 파일이 없다.
+    private var fileGone: Bool { if case .installed(_, true) = phase { true } else { false } }
+    private var confirming: Bool { if case .confirm = phase { true } else { false } }
+
+    private var opened: Bool { if case .opened = phase { true } else { false } }
+
+    private func install(replace: Bool) {
+        draft = nil
+        phase = .working
+        onInstall(replace, name, openAfter) { phase = $0 }
+    }
+
+    private func installButton(_ kind: InstallKind) -> some View {
+        let note: String? = switch phase {
+        case .ready(let note): note
+        case .confirm(let note): note
+        case .opened(let note): note
+        case .installed(let app, _): app.deletingPathExtension().lastPathComponent
+        case .working: nil
+        }
+        return Button {
+            switch phase {
+            case .ready: install(replace: false)
+            case .confirm: install(replace: true)
+            case .installed(let app, _): onInstalled(app)
+            case .opened: onTrash { phase = $0 }
+            case .working: break
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if case .installed(let app, _) = phase {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: kind != .package ? "square.and.arrow.down" : opened ? "trash" : "shippingbox")
+                        .foregroundStyle(iceBlue).frame(width: 18)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.title(phase)).fontWeight(.semibold)
+                    if let note {
+                        Text(note).font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 4)
+                if phase == .working { ProgressView().controlSize(.small) } else { KeyCap("⌘↩") }
+            }
+        }
+        .buttonStyle(TileButtonStyle())
+        .keyboardShortcut(draft == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
+        .disabled(phase == .working)
+    }
 
     private var name: String { renamedFilename(file.lastPathComponent, stem: draft ?? stem) }
 
@@ -315,139 +381,21 @@ struct PickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: file.path))
-                    .resizable().frame(width: 36, height: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    if let draft {
-                        HStack(spacing: 0) {
-                            TextField("", text: Binding(get: { draft }, set: { self.draft = $0 }))
-                                .textFieldStyle(.plain)
-                                .focused($nameFocused)
-                                .onAppear { nameFocused = true }
-                                .onSubmit { stem = self.draft ?? stem; self.draft = nil }
-                            let ext = file.pathExtension
-                            if !ext.isEmpty { Text("." + ext).foregroundStyle(.secondary).fixedSize() }
-                        }
-                        .fontWeight(.semibold)
-                    } else {
-                        Button {
-                            draft = (name as NSString).deletingPathExtension
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                                Image(systemName: "pencil").font(.caption).foregroundStyle(.tertiary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .keyboardShortcut(KeyboardShortcut(.return, modifiers: []))
-                        .help(L("이름 바꾸기"))
-                    }
-                    Text(appActive ? subtitle : L("클릭하면 키로 고를 수 있습니다"))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Button { openAfter.toggle() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: openAfter ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(openAfter ? Color.accentColor : .secondary)
-                        Text(L("옮긴 후 열기"))
-                        KeyCap("=")
-                    }
-                }
-                .buttonStyle(.borderless)
-                .font(.callout)
-                .fixedSize()
-                // ponytail: = 가 shift 조합인 자판(독일어 등)에선 안 먹을 수 있다. 그러면 키를 설정으로 뺄 것.
-                .keyboardShortcut(draft == nil ? KeyboardShortcut("=", modifiers: []) : nil)
-                .help(L("옮긴 뒤 이 파일을 기본 앱으로 엽니다."))
-            }
-            if !level.trail.isEmpty {
-                HStack(spacing: 6) {
-                    Button { _ = level.up() } label: {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left"); KeyCap("⌫") }
-                    }
-                    .buttonStyle(.borderless)
-                    .help(L("위로"))
-                    Text(level.trail.map(\.name).joined(separator: " › "))
-                        .lineLimit(1).truncationMode(.head)
-                }
-                .font(.callout).foregroundStyle(.secondary)
-            }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                ForEach(Array(level.items.prefix(level.shownCount).enumerated()), id: \.offset) { i, item in
-                    let key = i < level.keys.count ? level.keys[i] : nil
-                    let nested = level.nested.contains(item.url)
-                    // 그냥 누르면 이 폴더로 옮기고, ⇧ 를 누른 채 클릭하면 하위 폴더로 들어간다(⇧+키는 KeyPanel 이 받는다).
-                    Button {
-                        if NSEvent.modifierFlags.contains(.shift) { level.enter(item) } else { onMove(item.url, name, batch, openAfter) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder.fill").foregroundStyle(iceBlue)
-                            Text(item.name).lineLimit(1)
-                            Spacer(minLength: 4)
-                            if nested { Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary) }
-                            if let key { KeyCap(key) }
-                        }
-                    }
-                    .buttonStyle(TileButtonStyle())
-                    .keyboardShortcut(draft == nil ? key.map { KeyboardShortcut(KeyEquivalent(Character($0)), modifiers: []) } : nil)
-                    .help((item.url.path as NSString).abbreviatingWithTildeInPath
-                          + (nested ? "\n" + L("⇧를 누른 채 고르면 하위 폴더로 들어갑니다") : ""))
-                }
-            }
-            if !queue.files.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(L("대기 중 %ld개", queue.files.count)).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button { batch.toggle() } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: batch ? "checkmark.square.fill" : "square")
-                                    .foregroundStyle(batch ? Color.accentColor : .secondary)
-                                Text(L("일괄 옮기기"))
-                                KeyCap("⌘A")
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                        .keyboardShortcut(draft == nil ? KeyboardShortcut("a", modifiers: .command) : nil)
-                        .help(L("폴더를 고르면 대기 중인 파일도 같은 곳으로 옮깁니다. 바꾼 이름은 이 파일에만 적용됩니다."))
-                    }
-                    ForEach(queue.files.prefix(3), id: \.self) { url in
-                        HStack(spacing: 6) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 16, height: 16)
-                            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                        }
-                        .foregroundStyle(batch ? HierarchicalShapeStyle.primary : .secondary)
-                    }
-                    if queue.files.count > 3 {
-                        Text(L("외 %ld개", queue.files.count - 3)).foregroundStyle(.tertiary)
-                    }
-                }
-                .font(.callout)
-            }
-            HStack {
-                Button(L("다른 위치…")) { onOther(name, batch, openAfter) }
-                Spacer()
-                // 이름을 고치는 중엔 esc 가 편집만 취소하고, 하위 폴더에 들어가 있으면 한 단계 위로 간다.
-                Button { if draft != nil { draft = nil } else if !level.up() { onKeep(name) } } label: {
-                    HStack(spacing: 5) { Text(level.trail.isEmpty ? L("그대로 두기") : L("위로")); KeyCap("esc") }
+            if let kind = InstallKind(file) { installButton(kind) }
+            if fileGone {
+                Button { onInstalled(nil) } label: {
+                    HStack(spacing: 5) { Text(L("닫기")); KeyCap("esc") }
                 }
                 .keyboardShortcut(.cancelAction)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                // 설치 프로그램을 여는 건 파일을 건드리지 않는다. macOS 확인 창에 막혀 오래 걸려도 그대로 두거나 옮길 수 있게 둔다.
+                let busy = phase == .working && InstallKind(file) != .package
+                picker.disabled(busy).opacity(busy ? 0.5 : 1)
             }
-            // 양옆 버튼 폭이 달라도 진짜 가운데에 오도록 Spacer 대신 overlay
-            .overlay {
-                if hiddenCount > 0 {
-                    Button { level.expanded.toggle() } label: {
-                        HStack(spacing: 5) { Text(level.expanded ? L("접기") : L("%ld개 더 보기", hiddenCount)); KeyCap("space") }
-                    }
-                    .keyboardShortcut(draft == nil ? KeyboardShortcut(.space, modifiers: []) : nil)
-                }
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .font(.callout)
         }
         .padding(16)
         .frame(width: 360)
@@ -457,20 +405,164 @@ struct PickerView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
     }
+
+    @ViewBuilder private var picker: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: file.path))
+                .resizable().frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                if let draft {
+                    HStack(spacing: 0) {
+                        TextField("", text: Binding(get: { draft }, set: { self.draft = $0 }))
+                            .textFieldStyle(.plain)
+                            .focused($nameFocused)
+                            .onAppear { nameFocused = true }
+                            .onSubmit { stem = self.draft ?? stem; self.draft = nil }
+                        let ext = file.pathExtension
+                        if !ext.isEmpty { Text("." + ext).foregroundStyle(.secondary).fixedSize() }
+                    }
+                    .fontWeight(.semibold)
+                } else {
+                    Button {
+                        draft = (name as NSString).deletingPathExtension
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                            Image(systemName: "pencil").font(.caption).foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(KeyboardShortcut(.return, modifiers: []))
+                    .help(L("이름 바꾸기"))
+                }
+                Text(appActive ? subtitle : L("클릭하면 키로 고를 수 있습니다"))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button { openAfter.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: openAfter ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(openAfter ? Color.accentColor : .secondary)
+                    Text(L("옮긴 후 열기"))
+                    KeyCap("=")
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+            .fixedSize()
+            // ponytail: = 가 shift 조합인 자판(독일어 등)에선 안 먹을 수 있다. 그러면 키를 설정으로 뺄 것.
+            .keyboardShortcut(draft == nil ? KeyboardShortcut("=", modifiers: []) : nil)
+            .help(L("옮긴 뒤 이 파일을 기본 앱으로 엽니다."))
+        }
+        if !level.trail.isEmpty {
+            HStack(spacing: 6) {
+                Button { _ = level.up() } label: {
+                    HStack(spacing: 4) { Image(systemName: "chevron.left"); KeyCap("⌫") }
+                }
+                .buttonStyle(.borderless)
+                .help(L("위로"))
+                Text(level.trail.map(\.name).joined(separator: " › "))
+                    .lineLimit(1).truncationMode(.head)
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+            ForEach(Array(level.items.prefix(level.shownCount).enumerated()), id: \.offset) { i, item in
+                let key = i < level.keys.count ? level.keys[i] : nil
+                let nested = level.nested.contains(item.url)
+                // 그냥 누르면 이 폴더로 옮기고, ⇧ 를 누른 채 클릭하면 하위 폴더로 들어간다(⇧+키는 KeyPanel 이 받는다).
+                Button {
+                    if NSEvent.modifierFlags.contains(.shift) { level.enter(item) } else { onMove(item.url, name, batch, openAfter) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.fill").foregroundStyle(iceBlue)
+                        Text(item.name).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if nested { Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary) }
+                        if let key { KeyCap(key) }
+                    }
+                }
+                .buttonStyle(TileButtonStyle())
+                .keyboardShortcut(draft == nil ? key.map { KeyboardShortcut(KeyEquivalent(Character($0)), modifiers: []) } : nil)
+                .help((item.url.path as NSString).abbreviatingWithTildeInPath
+                      + (nested ? "\n" + L("⇧를 누른 채 고르면 하위 폴더로 들어갑니다") : ""))
+            }
+        }
+        if !queue.files.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(L("대기 중 %ld개", queue.files.count)).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { batch.toggle() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: batch ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(batch ? Color.accentColor : .secondary)
+                            Text(L("일괄 옮기기"))
+                            KeyCap("⌘A")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .keyboardShortcut(draft == nil ? KeyboardShortcut("a", modifiers: .command) : nil)
+                    .help(L("폴더를 고르면 대기 중인 파일도 같은 곳으로 옮깁니다. 바꾼 이름은 이 파일에만 적용됩니다."))
+                }
+                ForEach(queue.files.prefix(3), id: \.self) { url in
+                    HStack(spacing: 6) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 16, height: 16)
+                        Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                    }
+                    .foregroundStyle(batch ? HierarchicalShapeStyle.primary : .secondary)
+                }
+                if queue.files.count > 3 {
+                    Text(L("외 %ld개", queue.files.count - 3)).foregroundStyle(.tertiary)
+                }
+            }
+            .font(.callout)
+        }
+        HStack {
+            Button(L("다른 위치…")) { onOther(name, batch, openAfter) }
+            Spacer()
+            // 이름을 고치는 중이거나 이미 있는 것을 바꿀지 묻는 중엔 esc 가 그것만 취소하고, 하위 폴더에 들어가 있으면 한 단계 위로 간다.
+            Button { if draft != nil { draft = nil } else if confirming { phase = .ready(note: nil) } else if !level.up() { onKeep(name) } } label: {
+                HStack(spacing: 5) { Text(confirming ? L("취소") : level.trail.isEmpty ? L("그대로 두기") : L("위로")); KeyCap("esc") }
+            }
+            .keyboardShortcut(.cancelAction)
+        }
+        // 양옆 버튼 폭이 달라도 진짜 가운데에 오도록 Spacer 대신 overlay
+        .overlay {
+            if hiddenCount > 0 {
+                Button { level.expanded.toggle() } label: {
+                    HStack(spacing: 5) { Text(level.expanded ? L("접기") : L("%ld개 더 보기", hiddenCount)); KeyCap("space") }
+                }
+                .keyboardShortcut(draft == nil ? KeyboardShortcut(.space, modifiers: []) : nil)
+            }
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .font(.callout)
+    }
 }
 
 // MARK: - 조정자
 
 final class Coordinator: NSObject, NSWindowDelegate {
+    /// 이미 다룬 파일. 폴더를 떠나면 잊는다(isNewFile).
     private var seen = Set<String>()
+    /// 다 받았는지 확인하는 중인 파일.
+    private var waiting = Set<String>()
     private let queue = FileQueue()
     private var panel: NSPanel?
     /// 지금 팝업이 다루는 파일. 닫히는 애니메이션 동안 눌린 키가 같은 파일을 또 옮기지 않게 먼저 비운다.
     private var current: URL?
     private var level: FolderLevel?
     var paused = false
+    /// 설치하는 동안엔 파일을 옮기지 않고, Flick 도 마운트를 떼고 나서 종료한다.
+    private(set) var installing = false
+    var onInstallEnd: (() -> Void)?
     /// 켜진 감시 폴더. FSEvents 는 하위 폴더까지 알려주므로 바로 아래 파일만 거른다.
-    var watchedDirs = Set<String>()
+    var watchedDirs = Set<String>() {
+        didSet { seen = seen.filter { FileManager.default.fileExists(atPath: $0) } }   // 감시를 끈 동안 떠난 파일
+    }
     // ponytail: 메모리에만 둔다, 재실행하면 비워짐. 필요해지면 history.jsonl 에 전체 경로 저장.
     /// 한 번에 옮긴 파일들의 (새 경로, 원래 폴더) 묶음, 최신이 앞. 일괄 옮기기는 한 묶음이라 한 번에 되돌린다.
     private(set) var recent: [[(dest: URL, origin: URL)]] = []
@@ -488,11 +580,13 @@ final class Coordinator: NSObject, NSWindowDelegate {
 
     func handle(path: String, removed: Bool) {
         if kept.contains(path) { pruneKept() }   // Finder 에서 옮기거나 지우면 이 경로로 이벤트가 온다
-        guard !paused, !removed else { return }
         guard watchedDirs.contains((path as NSString).deletingLastPathComponent) else { return }
         let name = (path as NSString).lastPathComponent
-        guard !shouldIgnore(name), !seen.contains(path) else { return }
-        seen.insert(path)
+        guard !shouldIgnore(name) else { return }
+        let busy = waiting.contains(path) || current?.path == path || queue.files.contains { $0.path == path }
+        guard isNewFile(path, exists: FileManager.default.fileExists(atPath: path), removed: removed,
+                        busy: busy, paused: paused, seen: &seen) else { return }
+        waiting.insert(path)
         waitUntilStable(URL(fileURLWithPath: path))
     }
 
@@ -502,23 +596,29 @@ final class Coordinator: NSObject, NSWindowDelegate {
         // Safari 는 리네임으로 파일을 넣고, 그 경로에 오는 자격 있는 이벤트는 딱 하나다.
         // 그 한 번의 stat 이 빗나가면 재시도할 이벤트가 없으므로 여기서 한 번 더 본다.
         guard let a = fileSize(url) else {
-            guard attempts == 0 else { seen.remove(url.path); return }
+            guard attempts == 0 else { giveUp(url); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
                 waitUntilStable(url, attempts: 1)
             }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
-            guard let b = fileSize(url) else { seen.remove(url.path); return }
+            guard let b = fileSize(url) else { giveUp(url); return }
             if a == b {
+                waiting.remove(url.path)
                 queue.files.append(url)
                 showNext()
             } else if attempts < 3600 {   // 30분 넘게 커지면 포기
                 waitUntilStable(url, attempts: attempts + 1)
             } else {
-                seen.remove(url.path)
+                giveUp(url)
             }
         }
+    }
+
+    private func giveUp(_ url: URL) {
+        waiting.remove(url.path)
+        seen.remove(url.path)
     }
 
     private func fileSize(_ url: URL) -> Int? {
@@ -528,7 +628,10 @@ final class Coordinator: NSObject, NSWindowDelegate {
     // ponytail: 파일당 팝업 1개, 큐 직렬 처리. 나머지는 팝업의 대기열에 보이고 일괄 옮기기로 한꺼번에 보낸다.
     // 대기열에서 몇 개만 골라 보내는 UI 는 없다 — 필요해지면 행마다 체크박스.
     private func showNext() {
-        guard panel == nil, !queue.files.isEmpty else { return }
+        guard panel == nil, current == nil, !queue.files.isEmpty else { return }
+        // 플러그인이 맡은 설정이면 감시도 이동도 그쪽이 한다 — 앱은 파일에 손대지 않는다.
+        // seen 은 남겨 둔다. 팝업으로 바꿨을 때 폴더에 있던 파일이 쏟아지지 않고, 떠난 파일은 handle 이 잊는다.
+        if DisplayTarget.current == .plugin { queue.files.removeAll(); return }
         let file = queue.files.removeFirst()
         guard let size = fileSize(file) else { seen.remove(file.path); showNext(); return }
         let presets = loadPresets()
@@ -537,6 +640,8 @@ final class Coordinator: NSObject, NSWindowDelegate {
         let host = sourceURL(of: file).flatMap { URL(string: $0)?.host }
         let subtitle = [ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file), host]
             .compactMap { $0 }.joined(separator: " · ")
+
+        current = file
 
         let view = PickerView(
             file: file,
@@ -556,7 +661,10 @@ final class Coordinator: NSObject, NSWindowDelegate {
                     self?.finish(file, into: dir, as: name, withQueue: withQueue, open: open)
                 }
             },
-            onKeep: { [weak self] in self?.keep(file, as: $0) }
+            onKeep: { [weak self] in self?.keep(file, as: $0) },
+            onInstall: { [weak self] in self?.install(file, replace: $0, as: $1, open: $2, done: $3) },
+            onInstalled: { [weak self] in self?.closeInstalled(file, open: $0) },
+            onTrash: { [weak self] in self?.trash(file, failed: $0) }
         )
 
         // 제목 표시줄 있는 창은 위 모서리만 시스템이 깎는다. 테두리 없이 만들고 모양은 뷰가 그린다.
@@ -572,7 +680,8 @@ final class Coordinator: NSObject, NSWindowDelegate {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.delegate = self
         p.isReleasedWhenClosed = false
-        p.onNavigate = { [level] event in
+        p.onNavigate = { [level, weak self] event in
+            guard self?.installing != true else { return false }
             let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
             // 물리 키 그대로의 글자로 본다 — ⇧1 이 "!" 가 아니라 "1" 로 읽힌다.
             if mods == .shift, let key = event.characters(byApplyingModifiers: [])?.lowercased() {
@@ -584,21 +693,6 @@ final class Coordinator: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: view)
         p.contentViewController = hosting   // 펼치면 창도 같이 커진다
         panel = p          // windowDidResize 보다 반드시 먼저
-        current = file
-
-        // 노치에도 같은 파일을 올린다. 노치에서 고르면 팝업에서 고른 것과 같은 경로로 간다.
-        Lake.shared.onPick = { [weak self] preset in
-            guard let self, self.current == file else { return }
-            if let preset {
-                self.finish(file, into: preset.url, as: file.lastPathComponent,
-                            withQueue: false, open: openAfterMoveDefault)
-            } else {
-                self.keep(file, as: file.lastPathComponent)
-            }
-        }
-        Lake.shared.onUndo = { [weak self] in self?.undoLast() }
-        Lake.shared.show(file: file, subtitle: subtitle, presets: presets,
-                         queued: queue.files.count)
         // 크기를 지금 확정해야 최종 위치를 알고 거기로 밀어 넣을 수 있다.
         p.setContentSize(hosting.view.fittingSize)
         pinToTopRight(p)
@@ -672,32 +766,32 @@ final class Coordinator: NSObject, NSWindowDelegate {
             let from = sourceURL(of: file)
             do {
                 let dest = try move(file, into: directory, as: name)
-                seen.remove(file.path)   // 경로가 비었으니 같은 이름을 또 받으면 새 파일이다
-                // 다른 감시 폴더로 옮겼으면 거기서 팝업이 다시 뜨지 않게 (undoLast 와 같은 이유)
-                if watchedDirs.contains(directory.path) { seen.insert(dest.path) }
-                appendHistory(name: file.lastPathComponent, from: from, dest: dest)
-                moved.insert((dest, file.deletingLastPathComponent()), at: 0)
+                moved.insert(record(file, movedTo: dest, from: from), at: 0)
                 if open, file == current { toOpen = dest }
             } catch {
                 failures.append("\(file.lastPathComponent)\n\(error.localizedDescription)")
             }
         }
-        if !moved.isEmpty {
-            recent = Array(([moved] + recent).prefix(5))
-            refreshWidgets()
-        }
-        if let first = moved.first, failures.isEmpty {
-            Lake.shared.finish("\(first.dest.lastPathComponent) → \(directory.lastPathComponent)",
-                               success: true)
-        } else if !failures.isEmpty {
-            Lake.shared.finish(L("옮기지 못했습니다"), success: false)
-        }
+        if !moved.isEmpty { remember(moved) }
         if !failures.isEmpty {
             showAlert(L("옮기지 못했습니다"),
                       failures.joined(separator: "\n\n") + "\n\n" + L("파일은 원래 폴더에 그대로 있습니다."))
         }
         close()
         if let toOpen { NSWorkspace.shared.open(toOpen) }
+    }
+
+    private func record(_ file: URL, movedTo dest: URL, from: String?) -> (dest: URL, origin: URL) {
+        seen.remove(file.path)   // 경로가 비었으니 같은 이름을 또 받으면 새 파일이다
+        // 다른 감시 폴더로 옮겼으면 거기서 팝업이 다시 뜨지 않게 (undoLast 와 같은 이유)
+        if watchedDirs.contains(dest.deletingLastPathComponent().path) { seen.insert(dest.path) }
+        appendHistory(name: file.lastPathComponent, from: from, dest: dest)
+        return (dest, file.deletingLastPathComponent())
+    }
+
+    private func remember(_ group: [(dest: URL, origin: URL)]) {
+        recent = Array(([group] + recent).prefix(5))
+        refreshWidgets()
     }
 
     /// 그대로 두되, 이름을 고쳤으면 그 폴더 안에서 바꾼다.
@@ -715,8 +809,71 @@ final class Coordinator: NSObject, NSWindowDelegate {
             }
         }
         if !kept.contains(path) { kept.append(path) }
-        Lake.shared.close()
         close()
+    }
+
+    private func install(_ file: URL, replace: Bool, as name: String, open: Bool, done: @escaping (InstallPhase) -> Void) {
+        switch InstallKind(file) {
+        case .app:
+            whileInstalling(file, { installApp(from: file, replace: replace) }) { result in
+                if result == .manual { NSWorkspace.shared.open(file) }
+                done(InstallPhase(result))
+            }
+        case .font:
+            let from = sourceURL(of: file)
+            whileInstalling(file, { installFont(file, as: name, replace: replace) }) { [self] result in
+                if let phase = InstallPhase(result) { done(phase) }
+                guard case .installed(let dest) = result else { return }
+                remember([record(file, movedTo: dest, from: from)])
+                close()
+                if open { NSWorkspace.shared.open(dest) }
+            }
+        case .package:
+            // 관리자 권한과 서명 확인은 macOS 설치 프로그램이 맡는다. 파일을 건드리지 않으니 끝날 때까지 종료를 막지도 않는다.
+            NSWorkspace.shared.open(file, configuration: .init()) { [weak self] _, error in
+                DispatchQueue.main.async {
+                    guard let self, file == self.current else { return }
+                    (self.panel as? KeyPanel)?.buttonDidChange()
+                    done(InstallPhase(openingFailedWith: error))
+                }
+            }
+        case nil: break
+        }
+    }
+
+    private func trash(_ file: URL, failed: (InstallPhase) -> Void) {
+        guard file == current else { return }
+        do {
+            try moveToTrash(file)
+            close()
+        } catch {
+            failed(.opened(note: L("휴지통으로 보내지 못했습니다") + "\n" + error.localizedDescription))
+        }
+    }
+
+    /// 화면이 멈추지 않게 뒤에서 하고, 그동안 이 파일을 옮기거나 Flick 을 끄지 못하게 한다.
+    private func whileInstalling<T>(_ file: URL, _ work: @escaping () -> T, done: @escaping (T) -> Void) {
+        guard file == current, !installing else { return }
+        installing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = work()
+            DispatchQueue.main.async { [self] in
+                installing = false
+                (panel as? KeyPanel)?.buttonDidChange()
+                done(result)
+                onInstallEnd?()
+            }
+        }
+    }
+
+    private func closeInstalled(_ file: URL, open app: URL?) {
+        guard file == current else { return }
+        if FileManager.default.fileExists(atPath: file.path) {
+            keep(file, as: file.lastPathComponent)   // 휴지통으로 못 보낸 .dmg 는 그대로 둔 파일로 남긴다
+        } else {
+            close()
+        }
+        if let app { NSWorkspace.shared.open(app) }
     }
 
     /// 위젯에서 누른, 그대로 뒀던 파일을 새로 받은 파일과 같은 대기열에 넣는다.
@@ -756,9 +913,13 @@ final class Coordinator: NSObject, NSWindowDelegate {
     }
 
     private func close() {
-        guard let p = panel, current != nil else { return }
+        guard let file = current else { return }
         current = nil
+        // 팝업이 떠 있는 동안 떠난 파일(휴지통으로 보낸 .dmg, 밖에서 지운 파일 등)
+        if !FileManager.default.fileExists(atPath: file.path) { seen.remove(file.path) }
         level?.onLeaf = nil
+        // 노치에 띄웠으면 닫을 팝업이 없다 — 애니메이션 없이 바로 다음 파일로.
+        guard let p = panel else { showNext(); return }
         // 사라지는 동안엔 panel 을 쥐고 있어 다음 팝업이 겹쳐 뜨지 않고 큐에서 기다린다.
         slideOut(p) { [weak self] in
             p.orderOut(nil)   // windowWillClose 를 거치지 않으므로 여기서 직접 정리한다
@@ -808,7 +969,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var watchedDirs: [String] = []
 
+    /// 같은 번들 ID 의 Flick 이 이미 떠 있는지. 설치본과 레포 빌드가 둘 다 등록돼 있으면
+    /// 위젯·로그인 항목이 다른 쪽을 띄워 메뉴바에 둘이 생긴다 — 그럴 땐 주소만 넘기고 끈다.
+    private let twin = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        .first { $0 != .current }
+    private var forwarding = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if twin != nil {
+            if !forwarding { NSApp.terminate(nil) }
+            return
+        }
         _ = loadPresets()   // 없으면 기본 프리셋 파일 생성
         pruneHistory()
 
@@ -825,6 +996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem?.menu = menu
 
+        migrateDisplayTarget()
         updateWatcher()
         // 설정 창에서 감시 폴더를 바꾸면 바로 반영한다. 다른 설정이 바뀔 땐 경로가 같아 그냥 넘어간다.
         // 언어를 바꾸면 위젯 문구도 바꾼다. 내용이 같으면 refreshWidgets 가 쓰지 않는다.
@@ -837,6 +1009,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         checkForUpdate()
         Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard coordinator.installing else { return .terminateNow }
+        coordinator.onInstallEnd = { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
     }
 
     /// GitHub 최신 릴리즈 태그(v1.2 등)가 지금 버전보다 높으면 메뉴에 띄우고, 버전마다 한 번만 창으로 알린다.
@@ -948,6 +1126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 바탕화면 위젯의 행을 누르면 flick:// 주소로 온다. 꺼져 있었으면 이걸로 켜진다.
     func application(_ application: NSApplication, open urls: [URL]) {
+        if let twinURL = twin?.bundleURL {
+            forwarding = true
+            NSWorkspace.shared.open(urls, withApplicationAt: twinURL, configuration: .init()) { _, _ in
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+            return
+        }
         for url in urls {
             switch WidgetLink(url: url) {
             case .kept(let path)?: coordinator.reopenKept(path)
